@@ -1,14 +1,28 @@
 import os
 import cv2
+import numpy as np
 from picamera2 import Picamera2
 
 # Area of Interest (x, y, width, height) for 320x240
-x, y, w, h = 110, 70, 60, 60
+x, y, w, h = 125, 85, 30, 30
 
-# Detection thresholds
-DOMINANCE_THRESHOLD = 55.0   # How strongly the target color must stand out over non-target channels
-MIN_COLOR_LEVEL = 95.0       # Minimum brightness for the dominant channel(s) to ignore dark noise
-YELLOW_BALANCE_MAX = 45.0    # Max allowed |R - G| difference for yellow so orange/red/green don't misclassify
+# Per-color dominance thresholds (lower = easier to trigger)
+RED_DOMINANCE = 35.0
+GREEN_DOMINANCE = 22.0
+BLUE_DOMINANCE = 22.0
+YELLOW_DOMINANCE = 22.0
+
+# Per-color minimum brightness floors (lower = works in dimmer light / on darker surfaces)
+MIN_RED_LEVEL = 75.0
+MIN_GREEN_LEVEL = 55.0
+MIN_BLUE_LEVEL = 55.0
+MIN_YELLOW_LEVEL = 55.0
+
+YELLOW_BALANCE_MAX = 65.0       # Max allowed |R - G| spread for yellow
+RED_MAX_GREEN_RATIO = 0.65      # Blocks dim yellow from triggering as RED
+
+# Fraction of AOI pixels (0.0 to 1.0) that must qualify to trigger detection
+MIN_PIXEL_RATIO = 0.20
 
 FRAME_WIDTH = 320
 FRAME_HEIGHT = 240
@@ -16,7 +30,7 @@ PRINT_EVERY_N_FRAMES = 15
 
 # BGR colors for OpenCV rectangle and text
 COLOR_MAP = {
-    "NONE": (128, 128, 128),    # Grey when no target color is detected
+    "NONE": (128, 128, 128),    # Grey when no color meets MIN_PIXEL_RATIO
     "RED": (0, 0, 255),         # Red (BGR)
     "GREEN": (0, 255, 0),       # Green (BGR)
     "BLUE": (255, 0, 0),        # Blue (BGR)
@@ -39,30 +53,72 @@ def write_sysfs(path: str, value: str):
         pass
 
 
-def detect_color(avg_r: float, avg_g: float, avg_b: float):
-    """Return (detected_color_name, score) using channel dominance."""
-    # Check Yellow first (both Red and Green strong, Blue low)
-    yellow_base = min(avg_r, avg_g)
-    yellow_score = yellow_base - avg_b
-    if (
-        yellow_score > DOMINANCE_THRESHOLD
-        and yellow_base >= MIN_COLOR_LEVEL
-        and abs(avg_r - avg_g) <= YELLOW_BALANCE_MAX
-    ):
-        return "YELLOW", yellow_score
+def detect_color_pixel_ratio(aoi_bgr: np.ndarray):
+    """Return (color_name, score, ratio_pct, ratios_dict) using qualifying AOI pixels."""
+    ratios_dict = {"RED": 0.0, "GREEN": 0.0, "BLUE": 0.0, "YELLOW": 0.0}
+    if aoi_bgr.size == 0:
+        return "NONE", 0.0, 0.0, ratios_dict
 
-    # Check single-channel dominance for Red, Green, and Blue
+    # Picamera2 "RGB888" memory layout: index 0 = B, index 1 = G, index 2 = R
+    b = aoi_bgr[:, :, 0].astype(np.int16)
+    g = aoi_bgr[:, :, 1].astype(np.int16)
+    r = aoi_bgr[:, :, 2].astype(np.int16)
+    total_pixels = b.size
+
+    y_min = np.minimum(r, g)
+    y_diff = y_min - b
+    yellow_mask = (
+        (y_diff > YELLOW_DOMINANCE)
+        & (y_min >= MIN_YELLOW_LEVEL)
+        & (np.abs(r - g) <= YELLOW_BALANCE_MAX)
+    )
+
+    r_diff = r - np.maximum(g, b)
+    not_yellow_like = g <= (r.astype(np.float32) * RED_MAX_GREEN_RATIO)
+    red_mask = (
+        (r_diff > RED_DOMINANCE)
+        & (r >= MIN_RED_LEVEL)
+        & not_yellow_like
+    )
+
+    g_diff = g - np.maximum(r, b)
+    green_mask = (g_diff > GREEN_DOMINANCE) & (g >= MIN_GREEN_LEVEL)
+
+    b_diff = b - np.maximum(r, g)
+    blue_mask = (b_diff > BLUE_DOMINANCE) & (b >= MIN_BLUE_LEVEL)
+
     candidates = [
-        ("RED", avg_r, avg_r - max(avg_g, avg_b)),
-        ("GREEN", avg_g, avg_g - max(avg_r, avg_b)),
-        ("BLUE", avg_b, avg_b - max(avg_r, avg_g)),
+        ("YELLOW", yellow_mask, y_diff),
+        ("RED", red_mask, r_diff),
+        ("GREEN", green_mask, g_diff),
+        ("BLUE", blue_mask, b_diff),
     ]
 
-    best_name, best_level, best_score = max(candidates, key=lambda item: item[2])
-    if best_score > DOMINANCE_THRESHOLD and best_level >= MIN_COLOR_LEVEL:
-        return best_name, best_score
+    best_color = "NONE"
+    best_ratio = 0.0
+    best_score = 0.0
+    fallback_ratio = 0.0
+    fallback_score = 0.0
 
-    return "NONE", best_score
+    for color_name, mask, diff_map in candidates:
+        cnt = int(np.count_nonzero(mask))
+        ratio = cnt / total_pixels
+        ratios_dict[color_name] = ratio * 100.0
+        mean_diff = float(diff_map[mask].mean()) if cnt > 0 else 0.0
+
+        if ratio > fallback_ratio:
+            fallback_ratio = ratio
+            fallback_score = mean_diff
+
+        if ratio >= MIN_PIXEL_RATIO and ratio > best_ratio:
+            best_color = color_name
+            best_ratio = ratio
+            best_score = mean_diff
+
+    if best_color == "NONE":
+        return "NONE", fallback_score, fallback_ratio * 100.0, ratios_dict
+
+    return best_color, best_score, best_ratio * 100.0, ratios_dict
 
 
 picam2 = Picamera2()
@@ -82,7 +138,6 @@ frame_count = 0
 
 try:
     while True:
-        # In Picamera2 "RGB888" memory layout: index 0 = Blue, 1 = Green, 2 = Red
         frame = picam2.capture_array()
         if frame is None or frame.size == 0:
             print("Can't receive frame")
@@ -96,17 +151,12 @@ try:
         x1 = max(x0 + 1, min(x0 + w, fw))
         y1 = max(y0 + 1, min(y0 + h, fh))
 
-        # Slice each channel inside the AOI once
         aoi = frame[y0:y1, x0:x1]
-        avg_blue = float(aoi[:, :, 0].mean())
-        avg_green = float(aoi[:, :, 1].mean())
-        avg_red = float(aoi[:, :, 2].mean())
+        new_color, score, ratio_pct, ratios_dict = detect_color_pixel_ratio(aoi)
 
-        new_color, score = detect_color(avg_red, avg_green, avg_blue)
         state_changed = new_color != detected_color
         detected_color = new_color
 
-        # Turn onboard ACT LED ON whenever any of the 4 colors is detected
         should_led_be_on = detected_color != "NONE"
         if should_led_be_on != led_on:
             led_on = should_led_be_on
@@ -116,7 +166,7 @@ try:
         cv2.rectangle(frame, (x0, y0), (x1, y1), outline_color, 2)
         cv2.putText(
             frame,
-            f"Color: {detected_color} ({score:.0f})",
+            f"{detected_color} | {ratio_pct:.0f}% (d:{score:.0f})",
             (10, 24),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.55,
@@ -128,8 +178,10 @@ try:
 
         if state_changed or (frame_count % PRINT_EVERY_N_FRAMES == 0):
             print(
-                f"R:{avg_red:.1f} G:{avg_green:.1f} B:{avg_blue:.1f} | "
-                f"Detected: {detected_color} (score:{score:.1f}) | LED: {'ON' if led_on else 'OFF'}"
+                f"Detected: {detected_color} | "
+                f"R:{ratios_dict['RED']:.0f}% G:{ratios_dict['GREEN']:.0f}% "
+                f"B:{ratios_dict['BLUE']:.0f}% Y:{ratios_dict['YELLOW']:.0f}% "
+                f"(min {MIN_PIXEL_RATIO * 100:.0f}%) | LED: {'ON' if led_on else 'OFF'}"
             )
 
         if cv2.waitKey(1) & 0xFF == ord("q"):
