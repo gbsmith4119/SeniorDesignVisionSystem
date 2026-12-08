@@ -1,8 +1,10 @@
 """
-Rotation Status Monitor - general framework (v4, ttkbootstrap)
+Rotation Status Monitor - general framework (v5, ttkbootstrap, single zone)
 - Status screen: Good (green) / Not Good (red) / No Signal (gray)
-- Settings screen: focus zones, 4 indicator colors (RGB/HSV + tolerance each),
-  expected rotation, light/dark theme, sample image behind zone preview (demo mode)
+- Settings screen: one focus zone (drag to move/resize), 4 indicator colors
+  (RGB/HSV + tolerance each), expected rotation, light/dark theme,
+  sample image behind the zone preview (demo mode)
+- One color seen by the zone gives the rotation:  C1=0, C2=90, C3=180, C4=270
 - Camera processing is NOT included. Plug in a DetectionSource.
 
 Requires:  pip install ttkbootstrap pillow
@@ -10,8 +12,8 @@ Requires:  pip install ttkbootstrap pillow
 import colorsys
 import json
 import math
-import tkinter as tk
 import sys
+import tkinter as tk
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,7 +38,7 @@ THEME_LIGHT = "flatly"
 
 FONT = "Helvetica"          # Tk maps this to a sensible default on Windows/Mac/Linux
 
-# --- Drag-to-edit zones on the preview
+# --- Drag-to-edit zone on the preview
 HANDLE_PX = 7        # how close (canvas pixels) the mouse must be to an edge/corner to grab it
 MIN_ZONE = 4         # smallest allowed zone width/height (camera pixels)
 
@@ -50,14 +52,14 @@ else:
                "n": "sb_v_double_arrow", "s": "sb_v_double_arrow",
                "e": "sb_h_double_arrow", "w": "sb_h_double_arrow",
                "move": "fleur", None: "arrow"}
-    
+
 # Status banner colors per mode
 STATUS_COLORS = {
     True:  {"good": "#00a37a", "bad": "#d9453a", "none": "#4a4f55"},   # dark mode
     False: {"good": "#18a689", "bad": "#d9453a", "none": "#95a5a6"},   # light mode
 }
 
-# Sample image shown behind the focus zones in demo mode (looked up next to this script)
+# Sample image shown behind the focus zone in demo mode (looked up next to this script)
 PREVIEW_IMAGE = Path(__file__).resolve().parent / "ColorSampleImage.jpg"
 PREVIEW_IMAGE_FIT = "cover"  # "cover" = crop to fill (no distortion), "stretch" = squash to frame
 
@@ -69,12 +71,9 @@ DEFAULT_CONFIG = {
     "poll_ms": 200,                         # how often the status is checked
     "dark_mode": True,                      # light/dark theme
     "frame_size": [640, 480],               # camera frame size (for preview scaling)
-    "zones": {
-        "zone1": {"x": 100, "y": 200, "w": 80, "h": 40},
-        "zone2": {"x": 300, "y": 200, "w": 80, "h": 40},
-    },
-    # Clockwise order around the object: C1 -> C2 -> C3 -> C4
-    # Shared by both zones. "tolerance" = max RGB distance that still counts as this color.
+    "zone": {"x": 178, "y": 393, "w": 40, "h": 40},   # the single focus zone
+    # C1 -> 0 deg, C2 -> 90 deg, C3 -> 180 deg, C4 -> 270 deg
+    # "tolerance" = max RGB distance that still counts as this color.
     "corner_colors": [
         {"name": "Red",    "rgb": [255, 0, 0],   "tolerance": DEFAULT_TOLERANCE},
         {"name": "Green",  "rgb": [0, 200, 0],   "tolerance": DEFAULT_TOLERANCE},
@@ -89,13 +88,21 @@ def load_config():
     if CONFIG_FILE.exists():
         try:
             saved = json.loads(CONFIG_FILE.read_text())
+
+            # migrate old two-zone files: keep Zone 1 as the single zone, drop Zone 2
+            old_zones = saved.pop("zones", None)
+            if "zone" not in saved and isinstance(old_zones, dict) and "zone1" in old_zones:
+                saved["zone"] = old_zones["zone1"]
+
             cfg.update(saved)
+            cfg["zone"] = {**DEFAULT_CONFIG["zone"], **dict(cfg["zone"])}
+
             # migrate old files that had one global tolerance
             legacy = saved.get("color_tolerance", DEFAULT_TOLERANCE)
             for c in cfg["corner_colors"]:
                 c.setdefault("tolerance", legacy)
             cfg.pop("color_tolerance", None)
-        except (json.JSONDecodeError, OSError, TypeError, AttributeError):
+        except (json.JSONDecodeError, OSError, TypeError, AttributeError, ValueError):
             cfg = deepcopy(DEFAULT_CONFIG)  # bad file -> defaults
     return cfg
 
@@ -105,7 +112,7 @@ def save_config(cfg):
 
 
 def on_config_changed(cfg):
-    """HOOK: called after settings are saved. Push zones/colors to the camera
+    """HOOK: called after settings are saved. Push the zone/colors to the camera
     script here (socket, queue, shared file, etc.). The camera script could also
     just read rotation_config.json."""
     pass
@@ -115,14 +122,14 @@ def on_config_changed(cfg):
 # DETECTION SOURCE  (replace with real input from the camera script)
 # ----------------------------------------------------------------------------
 class DetectionSource:
-    """Return (zone1_color, zone2_color) or None if no data.
-    Each color may be a name string ("Red") or an (r, g, b) tuple."""
+    """Return the color seen by the focus zone, or None if no data.
+    The color may be a name string ("Yellow") or an (r, g, b) tuple."""
     def get(self):
         raise NotImplementedError
 
 
 class ManualSource(DetectionSource):
-    """Test source: values are set by the demo panel."""
+    """Test source: the value is set by the demo panel."""
     def __init__(self):
         self.value = None
 
@@ -133,9 +140,8 @@ class ManualSource(DetectionSource):
 # ----------------------------------------------------------------------------
 # ROTATION LOGIC
 # ----------------------------------------------------------------------------
-# (zone1_corner_index, zone2_corner_index) for each rotation.
-# Only this exact order is valid; the reverse order is treated as "other".
-ROTATION_PAIRS = {0: (0, 1), 90: (1, 2), 180: (2, 3), 270: (3, 0)}
+# corner color index -> rotation in degrees
+ROTATION_BY_CORNER = {0: 0, 1: 90, 2: 180, 3: 270}
 
 
 @dataclass
@@ -143,7 +149,7 @@ class Result:
     signal: bool                 # False -> no data
     rotation: object = None      # 0/90/180/270/"other"
     good: bool = None
-    seen: tuple = ("-", "-")     # color names seen by each zone
+    seen: str = "-"              # name of the color the zone saw
 
 
 def identify_color(value, cfg):
@@ -170,14 +176,10 @@ def identify_color(value, cfg):
 def evaluate(detected, cfg):
     if detected is None:
         return Result(signal=False)
-    i, j = (identify_color(v, cfg) for v in detected)
-    names = tuple(cfg["corner_colors"][k]["name"] if k is not None else "Unknown"
-                  for k in (i, j))
-    rotation = "other"
-    for deg, pair in ROTATION_PAIRS.items():
-        if (i, j) == pair:
-            rotation = deg
-    return Result(True, rotation, rotation == cfg["expected_rotation"], names)
+    idx = identify_color(detected, cfg)
+    seen = cfg["corner_colors"][idx]["name"] if idx is not None else "Unknown"
+    rotation = ROTATION_BY_CORNER.get(idx, "other")
+    return Result(True, rotation, rotation == cfg["expected_rotation"], seen)
 
 
 # ----------------------------------------------------------------------------
@@ -203,50 +205,52 @@ class StatusScreen(ttk.Frame):
                                    font=(FONT, 44, "bold"), foreground="white",
                                    background=STATUS_COLORS[app.dark]["none"],
                                    padding=(0, 50))
-        self.indicator.pack(fill="x")
+        self.indicator.pack(fill="both", expand=True)
 
         # --- info cards
         cards = ttk.Frame(self)
         cards.pack(fill="x", pady=20)
         self.val = {}
-        for col, (key, title) in enumerate((("expected", "Expected"), ("detected", "Detected"),
-                                            ("z1", "Zone 1 sees"), ("z2", "Zone 2 sees"))):
+        for col, (key, title) in enumerate((("expected", "Expected"),
+                                            ("detected", "Detected"),
+                                            ("seen", "Color seen"))):
             cards.columnconfigure(col, weight=1, uniform="card")
             lf = ttk.LabelFrame(cards, text=title, padding=(12, 8))
             lf.grid(row=0, column=col, sticky="ew", padx=(0 if col == 0 else 8, 0))
             self.val[key] = ttk.Label(lf, text="-", font=(FONT, 15, "bold"))
             self.val[key].pack(anchor="w")
 
-        self.demo_boxes = []
+        self.demo_box = None
         if DEMO_MODE:
             self._build_demo_panel()
 
     # ---- demo panel (remove when the real source is connected)
     def _build_demo_panel(self):
-        box = ttk.LabelFrame(self, text="Demo / test input (remove when real source is connected)",
+        box = ttk.LabelFrame(self, text="Demo / test input",
                              padding=10)
         box.pack(fill="x", pady=10)
-        self.demo1 = tk.StringVar(value="(none)")
-        self.demo2 = tk.StringVar(value="(none)")
-        ttk.Label(box, text="Zone 1:").grid(row=0, column=0, padx=(0, 5))
-        cb1 = ttk.Combobox(box, textvariable=self.demo1, width=10, state="readonly")
-        cb1.grid(row=0, column=1)
-        ttk.Label(box, text="Zone 2:").grid(row=0, column=2, padx=(15, 5))
-        cb2 = ttk.Combobox(box, textvariable=self.demo2, width=10, state="readonly")
-        cb2.grid(row=0, column=3)
+        self.demo = tk.StringVar(value="(none)")
+        ttk.Label(box, text="Color seen:").grid(row=0, column=0, padx=(0, 5))
+        self.demo_box = ttk.Combobox(box, textvariable=self.demo, width=12, state="readonly")
+        self.demo_box.grid(row=0, column=1)
         ttk.Button(box, text="Send", bootstyle="primary",
-                   command=self._send_demo).grid(row=0, column=4, padx=15)
-        self.demo_boxes = [cb1, cb2]
+                   command=self._send_demo).grid(row=0, column=2, padx=15)
         self.refresh_demo_names()
 
     def refresh_demo_names(self):
-        names = ["(none)"] + [c["name"] for c in self.app.cfg["corner_colors"]]
-        for cb in self.demo_boxes:
-            cb.config(values=names)
+        if self.demo_box is None:
+            return
+        names = ["(none)"] + [c["name"] for c in self.app.cfg["corner_colors"]] + ["(unknown)"]
+        self.demo_box.config(values=names)
 
     def _send_demo(self):
-        a, b = self.demo1.get(), self.demo2.get()
-        self.app.source.value = None if "(none)" in (a, b) else (a, b)
+        v = self.demo.get()
+        if v == "(none)":
+            self.app.source.value = None            # no signal
+        elif v == "(unknown)":
+            self.app.source.value = "Unknown"       # matches no color -> "other"
+        else:
+            self.app.source.value = v
 
     # ---- display
     def update_status(self, res, cfg):
@@ -254,7 +258,7 @@ class StatusScreen(ttk.Frame):
         self.val["expected"].config(text=f"{cfg['expected_rotation']}°")
         if not res.signal:
             self.indicator.config(text="NO SIGNAL", background=pal["none"])
-            for k in ("detected", "z1", "z2"):
+            for k in ("detected", "seen"):
                 self.val[k].config(text="-")
             return
         if res.good:
@@ -263,8 +267,7 @@ class StatusScreen(ttk.Frame):
             self.indicator.config(text="INCORRECT", background=pal["bad"])
         rot = f"{res.rotation}°" if res.rotation != "other" else "Other (invalid)"
         self.val["detected"].config(text=rot)
-        self.val["z1"].config(text=res.seen[0])
-        self.val["z2"].config(text=res.seen[1])
+        self.val["seen"].config(text=res.seen)
 
 
 # ----------------------------------------------------------------------------
@@ -284,8 +287,8 @@ class ColorEditor:
         self.tol = tk.StringVar()
         self.f = [tk.StringVar() for _ in range(3)]
 
-        ttk.Label(parent, text=f"C{index + 1}", font=(FONT, 10, "bold")).grid(
-            row=row, column=0, padx=(0, 6), pady=4)
+        ttk.Label(parent, text=f"{ROTATION_BY_CORNER[index]}°",
+                  font=(FONT, 10, "bold")).grid(row=row, column=0, padx=(0, 8), pady=4, sticky="w")
         ttk.Entry(parent, textvariable=self.name, width=11).grid(row=row, column=1, padx=4)
         self.swatch = tk.Label(parent, width=6, relief="solid", bd=1)
         self.swatch.grid(row=row, column=2, padx=6, ipady=3)
@@ -384,7 +387,7 @@ class ColorEditor:
 # ----------------------------------------------------------------------------
 class SettingsScreen(ttk.Frame):
     PREVIEW_W, PREVIEW_H = 560, 420     # starting (minimum) preview size; it grows with the window
-    ZONE_COLORS = {"zone1": "#ff9800", "zone2": "#00e5ff"}
+    ZONE_COLOR = "#ff9800"
 
     def __init__(self, parent, app):
         super().__init__(parent, padding=20)
@@ -404,7 +407,7 @@ class SettingsScreen(ttk.Frame):
 
         # drag state
         self._drag = None           # active drag info, or None
-        self._hover = None          # zone currently under the mouse
+        self._hover = False         # mouse is over the zone
         self._suppress = False      # True while we set several vars at once
         self._cursor_mode = "unset"
 
@@ -442,18 +445,17 @@ class SettingsScreen(ttk.Frame):
                         command=self._theme_changed).grid(row=3, column=0, columnspan=2,
                                                           sticky="w", pady=(8, 0))
 
-        # --- Zones
-        for key, label in (("zone1", "Focus Zone 1"), ("zone2", "Focus Zone 2")):
-            f = ttk.LabelFrame(left, text=label, padding=10)
-            f.pack(fill="x", pady=4)
-            for n, (field, txt) in enumerate((("x", "X:"), ("y", "Y:"),
-                                              ("w", "Width:"), ("h", "Height:"))):
-                self._spin(f, f"{key}_{field}", txt, n // 2, 0 if n % 2 == 0 else 2)
+        # --- Focus zone
+        f = ttk.LabelFrame(left, text="Focus Zone", padding=10)
+        f.pack(fill="x", pady=4)
+        for n, (field, txt) in enumerate((("x", "X:"), ("y", "Y:"),
+                                          ("w", "Width:"), ("h", "Height:"))):
+            self._spin(f, f"zone_{field}", txt, n // 2, 0 if n % 2 == 0 else 2)
 
         # --- Preview (fills all the space the window gives it)
-        pf = ttk.LabelFrame(right, text="Focus zone preview", padding=10)
+        pf = ttk.LabelFrame(right, text="Focus Zone Preview", padding=10)
         pf.pack(fill="both", expand=True, pady=4)
-        ttk.Label(pf, text="Drag a zone to move it  •  drag its edges or corners to resize",
+        ttk.Label(pf, text="Drag inside the zone to move it  •  Drag its edges or corners to resize",
                   bootstyle="secondary", font=(FONT, 9)).pack(side="bottom", pady=(6, 0))
         self.canvas = tk.Canvas(pf, width=self.PREVIEW_W, height=self.PREVIEW_H,
                                 bg="#222222", highlightthickness=0)
@@ -469,7 +471,7 @@ class SettingsScreen(ttk.Frame):
 
         # --- Colors (full width)
         cf = ttk.LabelFrame(self, padding=10,
-                            text="Indicator colors - clockwise C1→C4, shared by both zones")
+                            text="Indicator colors - the color the zone sees sets the rotation")
         cf.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(10, 0))
         modebar = ttk.Frame(cf)
         modebar.grid(row=0, column=0, columnspan=12, sticky="w", pady=(0, 8))
@@ -506,6 +508,13 @@ class SettingsScreen(ttk.Frame):
     def _theme_changed(self):
         self.app.apply_theme(self.dark.get())     # live preview; saved only on Save & Apply
 
+    def refresh_colors(self):
+        """Re-apply colors that the theme switch overwrites (swatches + preview canvas)."""
+        for ed in self.editors:
+            ed._update_swatch()
+        self.canvas.config(bg="#222222")
+        self.draw_preview()
+
     def _mode_changed(self):
         for ed in self.editors:
             ed.set_mode(self.mode.get())
@@ -538,40 +547,31 @@ class SettingsScreen(ttk.Frame):
         except ValueError:
             return None
 
-    def _zone_rect(self, z):
+    def _zone_rect(self):
         """(x, y, w, h) in camera pixels, or None if the fields aren't valid yet."""
         try:
-            return tuple(self._int(f"{z}_{f}") for f in ("x", "y", "w", "h"))
+            return tuple(self._int(f"zone_{f}") for f in ("x", "y", "w", "h"))
         except ValueError:
             return None
 
     # ---- mouse: hit testing
     def _hit_test(self, cx, cy):
-        """Return (zone, mode) under the mouse, or None.
-        mode is 'move' or a resize handle: n, s, e, w, ne, nw, se, sw."""
+        """Return 'move' or a resize handle (n, s, e, w, ne, nw, se, sw) under the mouse, or None."""
         geo = self._frame_geometry()
-        if geo is None:
+        r = self._zone_rect()
+        if geo is None or r is None:
             return None
-        _, _, s, ox, oy = geo
-        move_hit = None
-        for z in ("zone2", "zone1"):            # zone 2 is drawn last, so it's "on top"
-            r = self._zone_rect(z)
-            if r is None:
-                continue
-            x, y, w, h = r
-            l, t = ox + x * s, oy + y * s
-            rt, b = ox + (x + w) * s, oy + (y + h) * s
-            mx = max(3, min(HANDLE_PX, (rt - l) / 3))     # smaller grab area on tiny zones
-            my = max(3, min(HANDLE_PX, (b - t) / 3))
-            if not (l - mx <= cx <= rt + mx and t - my <= cy <= b + my):
-                continue
-            horiz = "w" if abs(cx - l) <= mx else "e" if abs(cx - rt) <= mx else ""
-            vert = "n" if abs(cy - t) <= my else "s" if abs(cy - b) <= my else ""
-            mode = (vert + horiz) or "move"
-            if mode != "move":
-                return z, mode                  # edges/corners win over a move
-            move_hit = move_hit or (z, "move")
-        return move_hit
+        s, ox, oy = geo[2], geo[3], geo[4]
+        x, y, w, h = r
+        l, t = ox + x * s, oy + y * s
+        rt, b = ox + (x + w) * s, oy + (y + h) * s
+        mx = max(3, min(HANDLE_PX, (rt - l) / 3))     # smaller grab area on tiny zones
+        my = max(3, min(HANDLE_PX, (b - t) / 3))
+        if not (l - mx <= cx <= rt + mx and t - my <= cy <= b + my):
+            return None
+        horiz = "w" if abs(cx - l) <= mx else "e" if abs(cx - rt) <= mx else ""
+        vert = "n" if abs(cy - t) <= my else "s" if abs(cy - b) <= my else ""
+        return (vert + horiz) or "move"
 
     def _set_cursor(self, mode):
         if mode == self._cursor_mode:
@@ -587,8 +587,8 @@ class SettingsScreen(ttk.Frame):
         if self._drag:
             return
         hit = self._hit_test(e.x, e.y)
-        self._set_cursor(hit[1] if hit else None)
-        hover = hit[0] if hit else None
+        self._set_cursor(hit)
+        hover = hit is not None
         if hover != self._hover:
             self._hover = hover
             self.draw_preview()
@@ -597,17 +597,15 @@ class SettingsScreen(ttk.Frame):
         if self._drag:
             return
         self._set_cursor(None)
-        if self._hover is not None:
-            self._hover = None
+        if self._hover:
+            self._hover = False
             self.draw_preview()
 
     def _on_press(self, e):
-        hit = self._hit_test(e.x, e.y)
-        if hit is None:
+        mode = self._hit_test(e.x, e.y)
+        if mode is None:
             return
-        z, mode = hit
-        self._drag = {"zone": z, "mode": mode, "sx": e.x, "sy": e.y,
-                      "rect": self._zone_rect(z)}
+        self._drag = {"mode": mode, "sx": e.x, "sy": e.y, "rect": self._zone_rect()}
         self._set_cursor(mode)
         self.draw_preview()
 
@@ -616,7 +614,7 @@ class SettingsScreen(ttk.Frame):
         geo = self._frame_geometry()
         if not d or geo is None:
             return
-        fw, fh, s, _, _ = geo
+        fw, fh, s = geo[0], geo[1], geo[2]
         dx = round((e.x - d["sx"]) / s)         # mouse movement in camera pixels
         dy = round((e.y - d["sy"]) / s)
         x0, y0, w0, h0 = d["rect"]
@@ -637,13 +635,12 @@ class SettingsScreen(ttk.Frame):
             if "s" in mode:
                 b = min(fh, max(b + dy, t + MIN_ZONE))
 
-        z = d["zone"]
         self._suppress = True                   # set 4 values, then redraw once
         try:
-            self.v[f"{z}_x"].set(l)
-            self.v[f"{z}_y"].set(t)
-            self.v[f"{z}_w"].set(r - l)
-            self.v[f"{z}_h"].set(b - t)
+            self.v["zone_x"].set(l)
+            self.v["zone_y"].set(t)
+            self.v["zone_w"].set(r - l)
+            self.v["zone_h"].set(b - t)
         finally:
             self._suppress = False
         self.draw_preview()
@@ -651,8 +648,8 @@ class SettingsScreen(ttk.Frame):
     def _on_release(self, e):
         self._drag = None
         hit = self._hit_test(e.x, e.y)
-        self._hover = hit[0] if hit else None
-        self._set_cursor(hit[1] if hit else None)
+        self._hover = hit is not None
+        self._set_cursor(hit)
         self.draw_preview()
 
     # ---- preview background image
@@ -687,9 +684,8 @@ class SettingsScreen(ttk.Frame):
         self.v["expected"].set(str(cfg["expected_rotation"]))
         self.v["frame_w"].set(cfg["frame_size"][0])
         self.v["frame_h"].set(cfg["frame_size"][1])
-        for z in ("zone1", "zone2"):
-            for f in ("x", "y", "w", "h"):
-                self.v[f"{z}_{f}"].set(cfg["zones"][z][f])
+        for f in ("x", "y", "w", "h"):
+            self.v[f"zone_{f}"].set(cfg["zone"][f])
         self.dark.set(bool(cfg.get("dark_mode", True)))
         for ed, c in zip(self.editors, cfg["corner_colors"]):
             ed.name.set(c["name"])
@@ -697,7 +693,7 @@ class SettingsScreen(ttk.Frame):
             ed.set_mode(self.mode.get())
             ed.set_rgb(c["rgb"])
         self._drag = None
-        self._hover = None
+        self._hover = False
         self.draw_preview()
 
     def draw_preview(self):
@@ -712,27 +708,25 @@ class SettingsScreen(ttk.Frame):
                 self.canvas.create_image(ox, oy, image=bg, anchor="nw")
             self.canvas.create_rectangle(ox, oy, ox + fw * s, oy + fh * s, outline="#888888")
 
-            active = self._drag["zone"] if self._drag else self._hover
-            for z, col in self.ZONE_COLORS.items():
-                r = self._zone_rect(z)
-                if r is None:
-                    continue
+            r = self._zone_rect()
+            if r is not None:
+                col = self.ZONE_COLOR
                 x, y, w, h = r
                 l, t = ox + x * s, oy + y * s
                 rt, b = ox + (x + w) * s, oy + (y + h) * s
-                is_active = (z == active)
+                is_active = bool(self._drag) or self._hover
                 self.canvas.create_rectangle(l, t, rt, b, outline=col,
                                              width=3 if is_active else 2)
 
                 # label (shows exact numbers while the zone is active)
-                text = f"{z[-1]}: x{x} y{y}  {w}×{h}" if is_active else z[-1]
+                text = f"x{x} y{y}  {w}×{h}" if is_active else "Zone"
                 ty = t - 9 if t - oy >= 16 else b + 9
                 self.canvas.create_text(l + 4, ty + 1, text=text, fill="#000000",
                                         anchor="w", font=(FONT, 9, "bold"))   # shadow
                 self.canvas.create_text(l + 3, ty, text=text, fill=col,
                                         anchor="w", font=(FONT, 9, "bold"))
 
-                # grab handles on the active zone
+                # grab handles while active
                 if is_active:
                     pts = [(l, t), (rt, t), (l, b), (rt, b)]
                     if rt - l > 40:
@@ -755,13 +749,14 @@ class SettingsScreen(ttk.Frame):
             cfg["expected_rotation"] = int(self.v["expected"].get())
             cfg["frame_size"] = [self._int("frame_w"), self._int("frame_h")]
             cfg["dark_mode"] = bool(self.dark.get())
-            for z in ("zone1", "zone2"):
-                zc = {f: self._int(f"{z}_{f}") for f in ("x", "y", "w", "h")}
-                if zc["w"] <= 0 or zc["h"] <= 0:
-                    raise ValueError(f"{z} width/height must be > 0")
-                if zc["x"] + zc["w"] > cfg["frame_size"][0] or zc["y"] + zc["h"] > cfg["frame_size"][1]:
-                    raise ValueError(f"{z} extends outside the camera frame")
-                cfg["zones"][z] = zc
+
+            zc = {f: self._int(f"zone_{f}") for f in ("x", "y", "w", "h")}
+            if zc["w"] <= 0 or zc["h"] <= 0:
+                raise ValueError("Zone width/height must be > 0")
+            if zc["x"] + zc["w"] > cfg["frame_size"][0] or zc["y"] + zc["h"] > cfg["frame_size"][1]:
+                raise ValueError("Zone extends outside the camera frame")
+            cfg["zone"] = zc
+
             colors = [ed.commit() for ed in self.editors]
             if len({c["name"].lower() for c in colors}) != 4:
                 raise ValueError("Color names must be unique")
@@ -837,6 +832,8 @@ class App(ttk.Window):
             return
         self.dark = dark
         ttk.Style().theme_use(THEME_DARK if dark else THEME_LIGHT)
+        # ttkbootstrap repaints plain Tk widgets on a theme change; put our colors back
+        self.after(50, self.screens["SettingsScreen"].refresh_colors)
 
     def show(self, name):
         if name == "SettingsScreen":
